@@ -1,3 +1,7 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("./vercel-output-config.js", () => ({
@@ -344,7 +348,11 @@ describe("withEve", () => {
         },
         {
           appRoot: expect.stringContaining("/agents/support"),
-          buildCommand: "node '../../node_modules/eve/bin/eve.js' build",
+          // Default build command points node at wherever `eve` actually resolves from the app —
+          // not a hardcoded <nextRoot>/node_modules/eve, which does not exist when a workspace
+          // hoists eve to the repo root (issue #684). We assert the SHAPE, not a fixed relative
+          // depth, because the resolved location varies with the install layout.
+          buildCommand: expect.stringMatching(/^node '.*bin\/eve\.js' build$/),
           name: "support",
           publicRoutePrefix: "/eve/agents/support",
           servicePrefix: `${EVE_NEXT_SERVICE_PREFIX}/support`,
@@ -352,6 +360,50 @@ describe("withEve", () => {
       ],
       nextRoot: process.cwd(),
     });
+  });
+
+  it("points the default build command at hoisted eve in a workspace (issue #684)", async () => {
+    // Reproduce a monorepo where the package manager hoisted `eve` to the repo root, so the app's
+    // own node_modules has no eve. The old default command hardcoded <app>/node_modules/eve and
+    // died at deploy with "Cannot find module .../node_modules/eve/bin/eve.js". The fix resolves
+    // eve for real, which walks up to the hoisted copy.
+    const repoRoot = mkdtempSync(join(tmpdir(), "eve-hoist-"));
+    const appRoot = join(repoRoot, "apps", "web");
+    const hoistedBin = join(repoRoot, "node_modules", "eve", "bin", "eve.js");
+    mkdirSync(join(appRoot, "agents", "support"), { recursive: true });
+    mkdirSync(dirname(hoistedBin), { recursive: true });
+    writeFileSync(
+      join(repoRoot, "node_modules", "eve", "package.json"),
+      '{"name":"eve","version":"0.0.0"}',
+    );
+    writeFileSync(hoistedBin, "// eve cli\n");
+    writeFileSync(join(appRoot, "package.json"), '{"name":"web"}');
+
+    const previousCwd = process.cwd();
+    process.chdir(appRoot);
+    try {
+      vi.stubEnv("NODE_ENV", "production");
+      vi.stubEnv("EVE_NEXT_PRODUCTION_ORIGIN", "https://agent.example.com");
+      await resolveConfig(withEve<TestConfig>({}, { agents: { support: "./agents/support" } }));
+
+      const call = vi.mocked(ensureEveVercelOutputConfig).mock.calls.at(-1)?.[0] as {
+        agents: readonly { name?: string; buildCommand: string }[];
+      };
+      const support = call.agents.find((a) => a.name === "support");
+
+      // The discriminating check: the emitted path must point at a file that ACTUALLY EXISTS.
+      // The old hardcoded guess resolves to <app>/node_modules/eve (two levels up), which does
+      // not exist in a hoisted layout — that is the deploy-time crash. The fix resolves three
+      // levels up to the hoisted copy, which does exist.
+      const emitted = support?.buildCommand?.match(/^node '(.+)' build$/)?.[1];
+      expect(emitted).toBeDefined();
+      const resolvedFromAgent = join(appRoot, "agents", "support", emitted as string);
+      expect(existsSync(resolvedFromAgent)).toBe(true);
+      expect(resolvedFromAgent).toBe(hoistedBin);
+    } finally {
+      process.chdir(previousCwd);
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
   });
 
   it("uses adjacent stable local production ports for named agents", async () => {

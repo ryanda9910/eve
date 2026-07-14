@@ -1,7 +1,9 @@
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import type { NextConfig } from "next";
 
+import { EVE_PACKAGE_NAME } from "#internal/package-name.js";
 import { EVE_ROUTE_PREFIX } from "#protocol/routes.js";
 import { resolveEveDestinationPrefix } from "./server.js";
 import { ensureEveVercelOutputConfig } from "./vercel-output-config.js";
@@ -325,12 +327,48 @@ function toPosixPath(path: string): string {
   return path.replaceAll("\\", "/");
 }
 
+function resolveEveBinaryPath(nextRoot: string): string {
+  // The historical guess: `eve` lives directly under the Next app. Correct for a plain install.
+  const guess = join(nextRoot, "node_modules", EVE_PACKAGE_NAME, "bin", "eve.js");
+
+  // In a workspace the package manager HOISTS `eve` to the repo root, so <nextRoot>/node_modules/
+  // eve does not exist and the generated command dies with MODULE_NOT_FOUND at deploy time. Ask
+  // Node where `eve` actually resolves from the app — that walks the whole node_modules chain and
+  // handles hoisting for us.
+  try {
+    const requireFromNextRoot = createRequire(join(nextRoot, "noop.js"));
+    const packageJsonPath = requireFromNextRoot.resolve(`${EVE_PACKAGE_NAME}/package.json`);
+
+    // Only trust the resolved location if `eve` resolved out of an actual `node_modules` install.
+    // Two cases would otherwise poison the deploy config:
+    //   - the dev source tree, where eve resolves to packages/eve (no node_modules) and the emitted
+    //     path would point at the monorepo source instead of the installed package;
+    //   - a resolution that lands somewhere the deploy checkout will not reproduce.
+    // A relative path between two directories in the same checkout is portable (Vercel checks the
+    // whole repo out under one root), so a real install anywhere in the tree is safe to use.
+    if (isInsideNodeModules(packageJsonPath)) {
+      return join(dirname(packageJsonPath), "bin", "eve.js");
+    }
+    return guess;
+  } catch {
+    // Resolution can fail when the config is evaluated somewhere `eve` is not installed (and in
+    // tests that stub the tree). Keep the historical guess so behaviour never gets worse.
+    return guess;
+  }
+}
+
+// True when `eve`'s package.json sits under a `node_modules` directory, i.e. it is an installed
+// dependency rather than the in-repo source package (packages/eve) or a bare checkout.
+function isInsideNodeModules(packageJsonPath: string): boolean {
+  return dirname(packageJsonPath).split(/[\\/]/).includes("node_modules");
+}
+
 function createDefaultBuildCommand(input: {
   readonly agentRoot: string;
   readonly nextRoot: string;
 }): string {
   const eveBinaryPath = toPosixPath(
-    relative(input.agentRoot, join(input.nextRoot, "node_modules", "eve", "bin", "eve.js")),
+    relative(input.agentRoot, resolveEveBinaryPath(input.nextRoot)),
   );
   return `node ${quoteShellArg(eveBinaryPath)} build`;
 }
